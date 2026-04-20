@@ -150,6 +150,9 @@ TEMPLATE = """<!DOCTYPE html>
   .nav {{ margin-bottom: 1.5rem; font-size: 0.9rem; }}
   .nav a {{ text-decoration: none; }}
   .nav a:hover {{ text-decoration: underline; }}
+  .del-btn {{ background: none; border: none; color: var(--red); cursor: pointer;
+             font-family: inherit; font-size: 0.9em; padding: 0; }}
+  .del-btn:hover {{ text-decoration: underline; }}
 </style>
 </head>
 <body>
@@ -221,13 +224,18 @@ def render_index() -> str:
         for p in files:
             st = p.stat()
             mtime = _dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+            delete_form = (
+                f'<form method="post" action="/delete/{html.escape(p.name)}" style="margin:0">'
+                f'<button type="submit" class="del-btn">\u00d7</button>'
+                f"</form>"
+            )
             rows.append(
                 f"<tr><td><a href='/{html.escape(p.name)}'>{html.escape(p.stem)}</a></td>"
-                f"<td>{mtime}</td><td>{st.st_size}B</td></tr>"
+                f"<td>{mtime}</td><td>{st.st_size}B</td><td>{delete_form}</td></tr>"
             )
         body = (
             "<h1>commons</h1>"
-            "<table><thead><tr><th>File</th><th>Modified</th><th>Size</th></tr></thead>"
+            "<table><thead><tr><th>File</th><th>Modified</th><th>Size</th><th></th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
     footer = f"{len(files)} file(s) · {_dt.datetime.now():%Y-%m-%d %H:%M}"
@@ -236,7 +244,13 @@ def render_index() -> str:
 
 def render_file(path: pathlib.Path) -> str:
     body = _md()(path.read_text())
-    nav = "<p class='nav'><a href='/'>← index</a></p>"
+    delete_form = (
+        f'<form method="post" action="/delete/{html.escape(path.name)}" '
+        f'style="display:inline;margin-left:1rem">'
+        f'<button type="submit" class="del-btn">delete</button>'
+        f"</form>"
+    )
+    nav = f"<p class='nav'><a href='/'>← index</a>{delete_form}</p>"
     footer = _dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
     return TEMPLATE.format(title=path.stem, nav=nav, body=body, footer=footer)
 
@@ -269,6 +283,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+    def do_POST(self):  # noqa: N802
+        raw = unquote(self.path.split("?", 1)[0]).lstrip("/")
+
+        if not raw.startswith("delete/"):
+            self.send_error(404)
+            return
+
+        filename = raw[len("delete/") :]
+        target = (ROOT / filename).resolve()
+
+        # Path traversal guard
+        if not str(target).startswith(str(ROOT.resolve())):
+            self.send_error(400)
+            return
+
+        if not target.is_file():
+            self.send_error(404)
+            return
+
+        target.unlink()
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _handle_sse(self):
         """Stream Server-Sent Events to the client."""
