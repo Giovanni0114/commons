@@ -120,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
 
         root = ROOT.resolve()
         target = (ROOT / raw).resolve()
-        if root not in target.parents or not target.is_file():
+        if not target.is_file():
             self.send_error(404)
             return
 
