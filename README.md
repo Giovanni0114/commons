@@ -23,6 +23,16 @@ echo '# hello from commons' > /tmp/commons/hello.md
 curl http://localhost:8008/
 ```
 
+## Auto-refresh
+
+Pages update automatically when files change — no manual browser refresh needed.
+
+- **Index page:** updates when files are added or removed from `/tmp/commons/`
+- **File pages:** update when the rendered markdown file is modified on disk
+
+This uses Server-Sent Events (SSE) with a 2-second polling interval. No extra
+dependencies required.
+
 ## Use cases
 
 I use it like that, when I'm using Claude Code remote control from my phone and

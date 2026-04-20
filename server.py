@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import datetime as _dt
 import html
+import json
 import pathlib
+import queue
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -14,6 +18,94 @@ import mistune
 ROOT = pathlib.Path("/tmp/commons")
 BIND = "0.0.0.0"
 PORT = 8008
+
+
+class FileMonitor:
+    """Polls a directory for .md file changes, notifies listeners via SSE."""
+
+    def __init__(self, root: pathlib.Path, interval: float = 2.0):
+        self.root = root
+        self.interval = interval
+        self._prev: dict[str, float] = {}
+        self._listeners: list[queue.SimpleQueue] = []
+        self._lock = threading.Lock()
+
+    def _snapshot(self) -> dict[str, float]:
+        """Return {filename: mtime} for all .md files in root."""
+        result = {}
+        try:
+            for p in self.root.iterdir():
+                if p.is_file() and p.suffix == ".md":
+                    try:
+                        result[p.name] = p.stat().st_mtime
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return result
+
+    def _detect_changes(self) -> dict | None:
+        """Compare current state to previous. Return change info or None."""
+        curr = self._snapshot()
+        prev = self._prev
+
+        # Files added or removed → index changed
+        if set(curr.keys()) != set(prev.keys()):
+            self._prev = curr
+            return {"type": "index"}
+
+        # Check for modified files (return first one found)
+        for name, mtime in curr.items():
+            if prev.get(name) != mtime:
+                self._prev = curr
+                return {"type": "file", "name": name}
+
+        return None
+
+    def subscribe(self) -> queue.SimpleQueue:
+        """Register a new SSE listener. Returns a queue that receives events."""
+        q: queue.SimpleQueue = queue.SimpleQueue()
+        with self._lock:
+            self._listeners.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.SimpleQueue) -> None:
+        """Remove a listener."""
+        with self._lock:
+            try:
+                self._listeners.remove(q)
+            except ValueError:
+                pass
+
+    def _notify(self, event: dict) -> None:
+        """Push an event to all listeners."""
+        with self._lock:
+            for q in self._listeners:
+                q.put(event)
+
+    def _run(self) -> None:
+        """Background loop: poll for changes, notify listeners."""
+        self._prev = self._snapshot()
+        while not self._stop_event.is_set():
+            change = self._detect_changes()
+            if change is not None:
+                self._notify(change)
+            self._stop_event.wait(self.interval)
+
+    def start(self) -> None:
+        """Start the monitor background thread."""
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the monitor background thread."""
+        self._stop_event.set()
+        self._thread.join(timeout=5)
+
+
+_monitor: FileMonitor | None = None
+
 
 TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -64,6 +156,46 @@ TEMPLATE = """<!DOCTYPE html>
 {nav}
 {body}
 <p class="dim" style="margin-top:3rem;text-align:center;">{footer}</p>
+<script>
+(function() {{
+  var es = new EventSource('/events');
+  var currentFile = location.pathname.replace(/^\\//, '');
+  var isIndex = currentFile === '' || currentFile === 'index.html';
+
+  es.addEventListener('index', function(e) {{
+    if (isIndex) {{
+      fetch(location.href)
+        .then(function(r) {{ return r.text(); }})
+        .then(function(html) {{
+          var parser = new DOMParser();
+          var doc = parser.parseFromString(html, 'text/html');
+          var newBody = doc.querySelector('body');
+          if (newBody) document.body.innerHTML = newBody.innerHTML;
+        }});
+    }}
+  }});
+
+  es.addEventListener('file', function(e) {{
+    var data = JSON.parse(e.data);
+    if (!isIndex && data.name === currentFile) {{
+      fetch(location.href)
+        .then(function(r) {{ return r.text(); }})
+        .then(function(html) {{
+          var parser = new DOMParser();
+          var doc = parser.parseFromString(html, 'text/html');
+          var newBody = doc.querySelector('body');
+          if (newBody) document.body.innerHTML = newBody.innerHTML;
+        }});
+    }}
+  }});
+
+  es.onerror = function() {{
+    setTimeout(function() {{
+      es = new EventSource('/events');
+    }}, 3000);
+  }};
+}})();
+</script>
 </body>
 </html>
 """
@@ -114,11 +246,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         raw = unquote(self.path.split("?", 1)[0]).lstrip("/")
+
+        if raw == "events":
+            self._handle_sse()
+            return
+
         if raw in ("", "index.html"):
             self._send_html(render_index())
             return
 
-        root = ROOT.resolve()
         target = (ROOT / raw).resolve()
         if not target.is_file():
             self.send_error(404)
@@ -134,6 +270,38 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
 
+    def _handle_sse(self):
+        """Stream Server-Sent Events to the client."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        if _monitor is None:
+            return
+
+        q = _monitor.subscribe()
+        try:
+            while True:
+                try:
+                    event = q.get(timeout=30)
+                    event_type = event.get("type", "unknown")
+                    payload = json.dumps(event)
+                    self.wfile.write(
+                        f"event: {event_type}\ndata: {payload}\n\n".encode()
+                    )
+                    self.wfile.flush()
+                except queue.Empty:
+                    # Send keepalive comment to detect dead connections
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            _monitor.unsubscribe(q)
+
     def _send_html(self, text: str):
         data = text.encode("utf-8")
         self.send_response(200)
@@ -144,12 +312,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global _monitor
     ROOT.mkdir(parents=True, exist_ok=True)
+    _monitor = FileMonitor(ROOT)
+    _monitor.start()
     server = ThreadingHTTPServer((BIND, PORT), Handler)
-    print(f"commons serving {ROOT} on http://{BIND}:{PORT}", flush=True)
+    print(
+        f"commons serving {ROOT} on http://{BIND}:{PORT} (auto-refresh enabled)",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        _monitor.stop()
         server.server_close()
 
 
