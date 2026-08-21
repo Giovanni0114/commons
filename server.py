@@ -9,15 +9,17 @@ import json
 import pathlib
 import queue
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 import mistune
 
+HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path("/tmp/commons")
 BIND = "0.0.0.0"
 PORT = 8008
+MERMAID_ASSET_PATH = HERE / "static" / "mermaid.min.js"
+MERMAID_ASSET_URL = "_assets/mermaid.min.js"
 
 
 class FileMonitor:
@@ -134,6 +136,11 @@ TEMPLATE = """<!DOCTYPE html>
   pre {{ background: var(--code-bg); padding: 1rem; border-radius: 6px;
         overflow-x: auto; margin-bottom: 1rem; border: 1px solid var(--border); }}
   pre code {{ padding: 0; background: none; color: var(--fg); }}
+  .mermaid-diagram {{ background: var(--code-bg); border: 1px solid var(--border);
+                      border-radius: 6px; margin-bottom: 1rem; overflow-x: auto;
+                      padding: 1rem; text-align: center; }}
+  .mermaid-diagram svg {{ display: block; height: auto; margin: 0 auto; max-width: none; }}
+  .mermaid-error {{ color: var(--red); font-size: 0.85rem; margin: -0.5rem 0 1rem; }}
   table {{ width: 100%; border-collapse: collapse; margin-bottom: 1.2rem; font-size: 0.88rem; }}
   th {{ background: var(--code-bg); color: var(--accent); text-align: left;
        padding: 0.5rem 0.75rem; border: 1px solid var(--border); }}
@@ -156,8 +163,83 @@ TEMPLATE = """<!DOCTYPE html>
 {nav}
 {body}
 <p class="dim" style="margin-top:3rem;text-align:center;">{footer}</p>
+{mermaid_script}
 <script>
 (function() {{
+  if (window.mermaid) {{
+    mermaid.initialize({{
+      htmlLabels: false,
+      startOnLoad: false,
+      securityLevel: 'strict',
+      suppressErrorRendering: true,
+      theme: 'dark',
+      secure: Object.keys(mermaid.mermaidAPI.defaultConfig)
+    }});
+  }}
+
+  var mermaidDiagramId = 0;
+  var mermaidRenderQueue = Promise.resolve();
+
+  async function renderMermaidDiagramsNow() {{
+    if (!window.mermaid) return;
+
+    var blocks = document.querySelectorAll(
+      'pre > code.language-mermaid:not([data-mermaid-processed])'
+    );
+    for (var i = 0; i < blocks.length; i++) {{
+      var code = blocks[i];
+      code.setAttribute('data-mermaid-processed', 'true');
+      var priorError = code.parentElement.nextElementSibling;
+      if (priorError && priorError.classList.contains('mermaid-error')) {{
+        priorError.remove();
+      }}
+
+      try {{
+        var renderSource = code.textContent.split('\\n').filter(
+          function(line) {{ return !/^\\s*click\\s+/i.test(line); }}
+        ).join('\\n');
+        var NativeImage = window.Image;
+        window.Image = function() {{
+          throw new Error('Images are disabled in Mermaid diagrams.');
+        }};
+        var result;
+        try {{
+          result = await mermaid.render(
+            'commons-mermaid-' + mermaidDiagramId++,
+            renderSource
+          );
+        }} finally {{
+          window.Image = NativeImage;
+        }}
+        var diagram = document.createElement('div');
+        diagram.className = 'mermaid-diagram';
+        diagram.innerHTML = result.svg;
+        diagram.querySelectorAll('a').forEach(function(link) {{
+          link.replaceWith.apply(link, Array.from(link.childNodes));
+        }});
+        var svg = diagram.querySelector('svg');
+        if (svg && svg.viewBox.baseVal.width) {{
+          svg.style.width = svg.viewBox.baseVal.width + 'px';
+        }}
+        code.parentElement.replaceWith(diagram);
+      }} catch (error) {{
+        code.removeAttribute('data-mermaid-processed');
+        var message = document.createElement('p');
+        message.className = 'mermaid-error';
+        message.textContent = 'Unable to render Mermaid diagram.';
+        code.parentElement.after(message);
+        console.error('Mermaid render failed:', error);
+      }}
+    }}
+  }}
+
+  function renderMermaidDiagrams() {{
+    mermaidRenderQueue = mermaidRenderQueue.then(renderMermaidDiagramsNow);
+    return mermaidRenderQueue;
+  }}
+
+  renderMermaidDiagrams();
+
   var es = new EventSource('/events');
   var currentFile = location.pathname.replace(/^\\//, '');
   var isIndex = currentFile === '' || currentFile === 'index.html';
@@ -170,7 +252,10 @@ TEMPLATE = """<!DOCTYPE html>
           var parser = new DOMParser();
           var doc = parser.parseFromString(html, 'text/html');
           var newBody = doc.querySelector('body');
-          if (newBody) document.body.innerHTML = newBody.innerHTML;
+          if (newBody) {{
+            document.body.innerHTML = newBody.innerHTML;
+            renderMermaidDiagrams();
+          }}
         }});
     }}
   }});
@@ -184,7 +269,10 @@ TEMPLATE = """<!DOCTYPE html>
           var parser = new DOMParser();
           var doc = parser.parseFromString(html, 'text/html');
           var newBody = doc.querySelector('body');
-          if (newBody) document.body.innerHTML = newBody.innerHTML;
+          if (newBody) {{
+            document.body.innerHTML = newBody.innerHTML;
+            renderMermaidDiagrams();
+          }}
         }});
     }}
   }});
@@ -231,14 +319,22 @@ def render_index() -> str:
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
     footer = f"{len(files)} file(s) · {_dt.datetime.now():%Y-%m-%d %H:%M}"
-    return TEMPLATE.format(title="commons", nav="", body=body, footer=footer)
+    return TEMPLATE.format(
+        title="commons", nav="", body=body, footer=footer, mermaid_script=""
+    )
 
 
 def render_file(path: pathlib.Path) -> str:
     body = _md()(path.read_text())
     nav = "<p class='nav'><a href='/'>← index</a></p>"
     footer = _dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-    return TEMPLATE.format(title=path.stem, nav=nav, body=body, footer=footer)
+    return TEMPLATE.format(
+        title=path.stem,
+        nav=nav,
+        body=body,
+        footer=footer,
+        mermaid_script='<script src="/_assets/mermaid.min.js"></script>',
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -249,6 +345,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if raw == "events":
             self._handle_sse()
+            return
+
+        if raw == MERMAID_ASSET_URL:
+            self._send_javascript(MERMAID_ASSET_PATH)
             return
 
         if raw in ("", "index.html"):
@@ -306,6 +406,14 @@ class Handler(BaseHTTPRequestHandler):
         data = text.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_javascript(self, path: pathlib.Path):
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/javascript; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

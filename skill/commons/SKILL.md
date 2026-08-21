@@ -26,7 +26,7 @@ Do NOT use this for ephemeral output the user is already reading in the current 
    - `slow-query-analysis.md`
    - `gerrit-review-notes.md`
 2. Write the file directly to `/tmp/commons/<name>.md`. The directory always exists while the service is running; create it if missing (`mkdir -p /tmp/commons`).
-3. Write good markdown: a single `#` title, `##` section headings, lists, fenced code blocks, tables where they help. The renderer supports GFM tables, task lists, strikethrough, blockquotes, and fenced code.
+3. Write good markdown: a single `#` title, `##` section headings, lists, fenced code blocks, tables where they help. The renderer supports GFM tables, task lists, strikethrough, blockquotes, fenced code, and Mermaid diagrams. Use a fenced block tagged `mermaid` when a diagram improves the shared document.
 4. Tell the user the filename you used — that's how they find it in the index. One short sentence is enough; don't recap what you just wrote.
 
 ## Rules

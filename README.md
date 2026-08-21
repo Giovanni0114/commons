@@ -33,6 +33,23 @@ Pages update automatically when files change — no manual browser refresh neede
 This uses Server-Sent Events (SSE) with a 2-second polling interval. No extra
 dependencies required.
 
+## Mermaid diagrams
+
+Fenced blocks tagged `mermaid` render as diagrams:
+
+````markdown
+```mermaid
+flowchart LR
+    A[Markdown] --> B[Commons]
+    B --> C[Diagram]
+```
+````
+
+Mermaid is bundled locally, so diagrams work offline and use Commons' dark
+theme. Diagram links, callbacks, HTML labels, and external images are disabled.
+If a diagram is invalid or uses a disabled feature, its source remains visible
+with a short error message.
+
 ## Use cases
 
 I use it like that, when I'm using Claude Code remote control from my phone and
@@ -51,4 +68,3 @@ ln -sf "$PWD/skill/commons" ~/.claude/skills/commons
 
 After that an agent can be told "commons this" / "share this on commons" and it
 should know what to do.
-
