@@ -219,7 +219,7 @@ TEMPLATE = """<!DOCTYPE html>
         }});
         var svg = diagram.querySelector('svg');
         if (svg && svg.viewBox.baseVal.width) {{
-          svg.style.width = svg.viewBox.baseVal.width + 'px';
+          // svg.style.width = svg.viewBox.baseVal.width + 'px';
         }}
         code.parentElement.replaceWith(diagram);
       }} catch (error) {{
